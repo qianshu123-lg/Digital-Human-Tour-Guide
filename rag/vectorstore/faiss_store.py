@@ -5,7 +5,13 @@ import os
 
 
 class FaissStore:
-    def __init__(self, dimension: int = 384):
+    def __init__(self, dimension: int = None):
+        # 如果没有传入维度，自动获取
+        if dimension is None:
+            from rag.embedding.embedder import Embedder
+            dimension = Embedder().get_dimension()
+            print(f"📐 自动检测向量维度: {dimension}")
+
         self.dimension = dimension
         self.index = None
         self.docs = []
@@ -13,7 +19,9 @@ class FaissStore:
 
     def _init_index(self):
         """初始化FAISS索引"""
-        self.index = faiss.IndexFlatIP(self.dimension)  # 需要向量归一化
+        self.index = faiss.IndexFlatIP(self.dimension)  # 内积索引，需要向量归一化
+
+    # 其他方法保持不变（add, add_batch, search, save, load）
 
     def add(self, vector: np.ndarray, text: str, metadata: Dict = None):
         """添加向量和文档"""
