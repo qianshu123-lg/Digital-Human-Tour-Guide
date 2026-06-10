@@ -13,7 +13,7 @@ retriever = Retriever(vectorstore, embedder)
 llm = LLM()
 prompt_builder = PromptBuilder()
 
-kb = KnowledgeBuilder(retriever)
+kb = KnowledgeBuilder(vectorstore, embedder)
 rag = RAGPipeline(retriever, llm, prompt_builder)
 
 
