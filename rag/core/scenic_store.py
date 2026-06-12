@@ -1,133 +1,141 @@
 import os
-import sys
-
-sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import time
+from collections import defaultdict
+from threading import Lock
 
 from rag.vectorstore.faiss_store import FaissStore
-from rag.embedding.embedder import Embedder
+from rag.embedding.embedder import get_embedder
 
-
-# 景区 ID → 中文名映射
 SCENIC_META = {
     "lingshan":   "灵山胜境",
     "nianhuawan": "拈花湾禅意小镇",
 }
 
+# 缓存配置
+MAX_CACHED_SCENICS = 10        # 最多同时缓存几个景区
+TTL_SECONDS = 3600             # 1小时无人访问则释放
+
+
+class _CacheEntry:
+    """单个景区的缓存条目"""
+    def __init__(self, store: FaissStore):
+        self.store = store
+        self.access_count = 1           # LFU 计数
+        self.last_access = time.time()  # TTL 计时
+
 
 class ScenicStore:
     """
-    多景区知识库管理器。
+    多景区知识库管理器，LFU + TTL 缓存策略。
 
-    职责：
-    - 按 scenic_id 懒加载对应的 FAISS 索引（第一次用到才从磁盘读）
-    - 已加载的索引缓存在内存，避免重复 IO
-    - 支持热重载（管理员上传新文档后刷新索引，不需要重启服务）
-    - 提供景区列表查询
+    - 同一景区所有用户共用一个 FaissStore 实例
+    - 超过 MAX_CACHED_SCENICS 时淘汰访问频率最低的景区
+    - 超过 TTL_SECONDS 未访问自动释放
     """
 
     BASE_PATH = "data/faiss"
 
-    def __init__(self, embedder: Embedder = None):
-        self.embedder = embedder or Embedder()
-        # scenic_id -> FaissStore 实例
-        self._stores: dict[str, FaissStore] = {}
+    def __init__(self):
+        self.embedder = get_embedder()
+        self._cache: dict[str, _CacheEntry] = {}
+        self._lock = Lock()  # 多线程并发安全
 
     # ─────────────────────────────────────────
-    # 核心：获取指定景区的 FaissStore
+    # 对外接口
     # ─────────────────────────────────────────
 
     def get(self, scenic_id: str) -> FaissStore:
         """
         获取指定景区的向量库。
-        第一次调用时从磁盘加载，之后直接返回缓存。
-
-        scenic_id 示例："lingshan" / "nianhuawan"
+        已缓存 → 直接返回并更新频率；未缓存 → 从磁盘加载。
         """
-        if scenic_id not in self._stores:
-            self._load(scenic_id)
-        return self._stores[scenic_id]
+        with self._lock:
+            self._evict_expired()          # 先清掉 TTL 过期的
+
+            if scenic_id in self._cache:
+                entry = self._cache[scenic_id]
+                entry.access_count += 1
+                entry.last_access = time.time()
+                return entry.store
+
+            # 缓存未命中，需要加载
+            if len(self._cache) >= MAX_CACHED_SCENICS:
+                self._evict_lfu()          # 容量满了，淘汰频率最低的
+
+            store = self._load(scenic_id)
+            self._cache[scenic_id] = _CacheEntry(store)
+            return store
 
     def get_name(self, scenic_id: str) -> str:
-        """返回景区中文名，用于 Prompt 里的景区称呼"""
         return SCENIC_META.get(scenic_id, scenic_id)
 
-    # ─────────────────────────────────────────
-    # 热重载：管理员更新知识库后调用
-    # ─────────────────────────────────────────
-
     def reload(self, scenic_id: str):
-        """
-        热重载指定景区的索引。
-        管理员通过后台上传新文档、重建索引后，调用此方法刷新内存缓存。
-        不需要重启 Python 服务。
-        """
-        # 先移除旧缓存
-        self._stores.pop(scenic_id, None)
-        # 重新从磁盘加载
-        self._load(scenic_id)
+        """管理员更新知识库后调用，强制刷新指定景区缓存"""
+        with self._lock:
+            self._cache.pop(scenic_id, None)
+        self.get(scenic_id)  # 重新加载进缓存
         print(f"🔄 已热重载景区知识库：{scenic_id}")
 
-    def reload_all(self):
-        """重载所有已存在的景区索引"""
-        for scenic_id in self.list_available():
-            self.reload(scenic_id)
-
-    # ─────────────────────────────────────────
-    # 查询
-    # ─────────────────────────────────────────
+    def is_available(self, scenic_id: str) -> bool:
+        return os.path.exists(f"{self.BASE_PATH}/{scenic_id}.index")
 
     def list_available(self) -> list[str]:
-        """
-        返回磁盘上已存在的景区 ID 列表。
-        扫描 data/faiss/ 目录，找到有对应索引文件的景区。
-        """
-        available = []
         if not os.path.exists(self.BASE_PATH):
-            return available
+            return []
+        return [
+            f.replace(".index", "")
+            for f in os.listdir(self.BASE_PATH)
+            if f.endswith(".index")
+        ]
 
-        for scenic_id in os.listdir(self.BASE_PATH):
-            index_path = os.path.join(self.BASE_PATH, scenic_id)
-            # 判断是否是有效的 FAISS 索引目录
-            if os.path.isdir(index_path):
-                if os.path.exists(f"{index_path}.index"):
-                    available.append(scenic_id)
-            # 兼容非目录形式（直接以文件名存储）
-            elif scenic_id.endswith(".index"):
-                available.append(scenic_id.replace(".index", ""))
-
-        return available
-
-    def is_available(self, scenic_id: str) -> bool:
-        """判断某个景区的知识库是否已构建"""
-        index_file = f"{self.BASE_PATH}/{scenic_id}.index"
-        return os.path.exists(index_file)
+    def cache_status(self) -> list[dict]:
+        """查看当前缓存状态，调试用"""
+        with self._lock:
+            return [
+                {
+                    "scenic_id": sid,
+                    "access_count": e.access_count,
+                    "idle_seconds": int(time.time() - e.last_access),
+                    "name": self.get_name(sid),
+                }
+                for sid, e in self._cache.items()
+            ]
 
     # ─────────────────────────────────────────
-    # 内部
+    # 内部：缓存淘汰
     # ─────────────────────────────────────────
 
-    def _load(self, scenic_id: str):
-        """从磁盘加载景区索引到内存"""
+    def _evict_expired(self):
+        """TTL 淘汰：清掉超过 TTL_SECONDS 未访问的景区"""
+        now = time.time()
+        expired = [
+            sid for sid, e in self._cache.items()
+            if now - e.last_access > TTL_SECONDS
+        ]
+        for sid in expired:
+            del self._cache[sid]
+            print(f"♻️  TTL过期，释放景区缓存：{sid}")
+
+    def _evict_lfu(self):
+        """LFU 淘汰：踢掉访问频率最低的景区"""
+        if not self._cache:
+            return
+        lfu_sid = min(self._cache, key=lambda sid: self._cache[sid].access_count)
+        del self._cache[lfu_sid]
+        print(f"♻️  LFU淘汰，释放景区缓存：{lfu_sid}")
+
+    # ─────────────────────────────────────────
+    # 内部：磁盘加载
+    # ─────────────────────────────────────────
+
+    def _load(self, scenic_id: str) -> FaissStore:
         path = f"{self.BASE_PATH}/{scenic_id}"
-        index_file = f"{path}.index"
-
-        if not os.path.exists(index_file):
+        if not os.path.exists(f"{path}.index"):
             raise FileNotFoundError(
-                f"景区 [{scenic_id}] 的知识库不存在，请先运行 --init 构建索引。\n"
-                f"期望路径：{index_file}"
+                f"景区 [{scenic_id}] 的知识库不存在，请先构建索引。\n"
+                f"期望路径：{path}.index"
             )
-
         store = FaissStore()
         store.load(path)
-        self._stores[scenic_id] = store
         print(f"✅ 已加载景区知识库：{scenic_id}（{self.get_name(scenic_id)}）")
-
-
-# ── 独立测试 ──────────────────────────────────────────────────
-if __name__ == "__main__":
-    manager = ScenicStore()
-
-    print("磁盘上已有的景区知识库：", manager.list_available())
-
-    print("灵山胜境是否已构建：", manager.is_available("lingshan"))
-    print("拈花湾是否已构建：",   manager.is_available("nianhuawan"))
+        return store

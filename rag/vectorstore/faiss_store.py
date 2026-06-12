@@ -1,3 +1,4 @@
+from rag.config import config
 import numpy as np
 import faiss
 from typing import List, Dict, Any
@@ -5,16 +6,15 @@ import os
 
 
 class FaissStore:
-    def __init__(self, dimension: int = None):
-        # 如果没有传入维度，自动获取
-        if dimension is None:
-            from rag.embedding.embedder import Embedder
-            dimension = Embedder().get_dimension()
-            print(f"📐 自动检测向量维度: {dimension}")
+    def __init__(self, dimension=config.EMBEDDING_DIM):
 
         self.dimension = dimension
         self.index = None
         self.docs = []
+
+        self.lazy_loaded = False
+        self._path = None
+
         self._init_index()
 
     def _init_index(self):

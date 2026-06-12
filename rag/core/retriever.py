@@ -4,18 +4,20 @@ from typing import List
 
 
 class Retriever:
-    def __init__(self, vectorstore: FaissStore, embedder: Embedder):
+    def __init__(self, vectorstore, embedder):
         self.vectorstore = vectorstore
         self.embedder = embedder
+        self._loaded = True  # 默认已加载
 
-    def retrieve(self, query: str, top_k: int = 5) -> List[str]:
-        """
-        只做一件事：
-        query → 向量 → FAISS检索 → 返回文本
-        """
+    def _ensure_loaded(self):
+        # lazy hook（以后可以扩展多库）
+        if hasattr(self.vectorstore, "lazy_loaded"):
+            if not self.vectorstore.lazy_loaded:
+                self.vectorstore.load_if_needed()
+
+    def retrieve(self, query: str, top_k: int = 5):
 
         query_vec = self.embedder.embed(query)
-
         results = self.vectorstore.search(query_vec, top_k)
 
         return [r["text"] for r in results]
