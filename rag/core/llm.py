@@ -59,7 +59,7 @@ class LLM:
                 model=self.model,
                 messages=[{"role": "user", "content": prompt}],
                 temperature=0.7,
-                max_tokens=500,
+                max_tokens=300,
                 stream=True,   # ← 关键：开启流式
             )
             for chunk in stream:

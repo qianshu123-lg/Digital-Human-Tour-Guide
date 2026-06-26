@@ -1,7 +1,6 @@
 # main_api.py
 """
 FastAPI 主入口
-启动命令: uvicorn main_api:app --reload --port 8001
 """
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -67,4 +66,4 @@ async def root():
 if __name__ == "__main__":
     import uvicorn
 
-    uvicorn.run("main:app", host="0.0.0.0", port=8001, reload=True)
+    uvicorn.run("main:app", host="0.0.0.0", port=8001, reload=False)

@@ -1,6 +1,5 @@
-# rag/ingestion/extractor.py - 完整版
-
 import json
+import re
 from openai import AsyncOpenAI
 from rag.config import config
 
@@ -9,12 +8,23 @@ _PROMPT = """
 
 返回 JSON 数组，每个元素代表一个条目，字段如下（没有的留空字符串）：
 - name: 景点/项目名称
-- category: 类别，只能是"景点/票务/表演/餐饮/交通"之一
+- category: 类别，只能是"景点/票务/表演/餐饮/交通/路线"之一
 - description: 简介，不超过150字
-- open_time: 开放时间
-- ticket_price: 票价
-- duration: 游览时长建议
+- open_time: 开放时间（非路线类填写）
+- ticket_price: 票价（非路线类填写）
+- duration: 游览时长建议（如果是路线，填写预计花费的小时数）
 - tips: 注意事项
+- waypoints: 如果是路线类别，需要提供顺序节点数组，每个节点包含：
+  * name: 节点名称
+  * order: 顺序编号（从1开始）
+  * description: 该节点的简要说明（可选）
+
+如果不是路线类别，waypoints 为空数组。
+
+特别说明：
+1. 对于路线类条目，duration 填写预计小时数（纯数字，如"2.5"）
+2. 路线的 description 填写整体路线简介
+3. 路线的 open_time、ticket_price 留空字符串
 
 只返回 JSON 数组，不要任何解释，不要 markdown 代码块。
 
@@ -60,7 +70,7 @@ class StructuredExtractor:
                 model=config.DEEPSEEK_MODEL,
                 messages=[{"role": "user", "content": _PROMPT.format(text=text)}],
                 temperature=0.0,
-                max_tokens=3000,
+                max_tokens=4000,
             )
 
             raw = resp.choices[0].message.content.strip()
@@ -72,6 +82,31 @@ class StructuredExtractor:
             # 确保返回的是列表
             if not isinstance(items, list):
                 items = [items] if items else []
+
+            # 后处理：确保每个条目都有正确的字段
+            for item in items:
+                # 确保必填字段存在
+                item.setdefault("name", "")
+                item.setdefault("category", "")
+                item.setdefault("description", "")
+                item.setdefault("open_time", "")
+                item.setdefault("ticket_price", "")
+                item.setdefault("duration", "")
+                item.setdefault("tips", "")
+                item.setdefault("waypoints", [])
+
+                # 如果是路线类别但没有 waypoints，尝试从 description 中解析（降级方案）
+                if item.get("category") == "路线" and not item.get("waypoints"):
+                    item["waypoints"] = self._parse_waypoints_from_desc(
+                        item.get("description", "")
+                    )
+
+                # 确保 waypoints 中的每个节点都有正确的字段
+                if item.get("waypoints"):
+                    for wp in item["waypoints"]:
+                        wp.setdefault("name", "")
+                        wp.setdefault("order", 0)
+                        wp.setdefault("description", "")
 
             return {
                 "scenic_id": scenic_id,
@@ -94,3 +129,41 @@ class StructuredExtractor:
                 "status": "error",
                 "error": f"LLM调用失败: {str(e)}"
             }
+
+    def _parse_waypoints_from_desc(self, desc: str) -> list:
+        """
+        降级方案：从描述文本中简单解析顺序
+        处理类似 "南门→九龙灌浴→佛手广场" 或 "南门 -> 九龙灌浴" 的格式
+        """
+        if not desc:
+            return []
+
+        waypoints = []
+
+        # 匹配箭头分隔的序列
+        parts = re.split(r'[→>]\s*', desc)
+        if len(parts) > 1:
+            for idx, part in enumerate(parts):
+                # 去除前缀如"1."、"南门入园"中的"入园"
+                name = re.sub(r'^[\d\.\s]+', '', part.strip())
+
+                # 提取括号内的描述
+                desc_match = re.search(r'([^（(]+)(?:[（(]([^）)]+)[）)])?', name)
+                if desc_match:
+                    clean_name = desc_match.group(1).strip()
+                    extra_desc = desc_match.group(2).strip() if desc_match.group(2) else ""
+                else:
+                    clean_name = name
+                    extra_desc = ""
+
+                # 清理名称中的后缀词
+                clean_name = re.sub(r'(入园|出口|入口)$', '', clean_name).strip()
+
+                if clean_name:
+                    waypoints.append({
+                        "name": clean_name,
+                        "order": idx + 1,
+                        "description": extra_desc
+                    })
+
+        return waypoints

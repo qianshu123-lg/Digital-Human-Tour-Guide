@@ -1,53 +1,32 @@
 import concurrent.futures
-from typing import Optional, Iterator
+from typing import Optional
 
 from rag.core.query_router import QueryRouter
 from rag.db.repository import ScenicRepository
-from rag.core.retriever import Retriever
-from rag.core.llm import LLM
-from rag.core.prompt import PromptBuilder
 from rag.core.emotion_detector import EmotionDetector
 from rag.core.conversation import ConversationManager
 from rag.config import config
 
 
+FALLBACK_PHRASES = [
+    "不太清楚", "不确定", "建议咨询", "服务中心"
+]
+
+
 class RAGPipeline:
-    """
-    完整 RAG 问答管道（并发 + 流式版）。
 
-    执行顺序：
-    1. 情感识别 + 向量检索  ← 并发同时跑
-    2. 读取对话历史
-    3. 构建 Prompt
-    4. LLM 生成回答（支持流式/阻塞两种模式）
-    5. 写入对话历史
+    def __init__(self, retriever, llm, prompt_builder,
+                 emotion_detector: Optional[EmotionDetector] = None,
+                 conversation_manager: Optional[ConversationManager] = None):
 
-    注意：retriever 由 admin_backend 按 scenic_id 动态注入，
-    pipeline 本身不感知景区切换逻辑。
-    """
-
-    def __init__(
-        self,
-        retriever: Optional[Retriever],
-        llm: LLM,
-        prompt_builder: PromptBuilder,
-        emotion_detector: Optional[EmotionDetector] = None,
-        conversation_manager: Optional[ConversationManager] = None,
-    ):
         self.retriever = retriever
         self.llm = llm
         self.prompt_builder = prompt_builder
         self.emotion_detector = emotion_detector or EmotionDetector()
         self.conversation_manager = conversation_manager or ConversationManager(max_turns=10)
 
-    def _query_database(
-            self,
-            query,
-            area_id
-    ):
-
+    def _query_database(self, query, area_id):
         route = QueryRouter.route(query)
-
         if route != "db":
             return None
 
@@ -59,129 +38,119 @@ class RAGPipeline:
 
         return None
 
-    def _prepare(self, query: str, session_id: str, top_k: int, db_context, visitor_name):
-        """并发跑情感识别 + 向量检索，返回 (prompt, emotion)"""
+    def _prepare(self, query, session_id, top_k, db_context, visitor_name):
+
+        print(f"🟡 [_prepare] 开始, top_k={top_k!r}")
+
         with concurrent.futures.ThreadPoolExecutor() as executor:
-            emotion_future = executor.submit(self.emotion_detector.detect, query)
-            retrieve_future = executor.submit(self.retriever.retrieve, query, top_k)
-            emotion_result = emotion_future.result()
-            contexts = retrieve_future.result()
+            f1 = executor.submit(self.emotion_detector.detect, query)
+            f2 = executor.submit(self.retriever.retrieve, query, top_k)
+
+            try:
+                emotion_result = f1.result()
+                print(f"🟡 [_prepare] emotion_result={emotion_result!r}")
+            except Exception as e:
+                print(f"🔴 [_prepare] emotion_detector.detect 异常: {e!r}")
+                import traceback; traceback.print_exc()
+                raise
+
+            try:
+                contexts = f2.result()
+                print(f"🟡 [_prepare] contexts数量={len(contexts) if contexts else 0}")
+            except Exception as e:
+                print(f"🔴 [_prepare] retriever.retrieve 异常: {e!r}")
+                import traceback; traceback.print_exc()
+                raise
 
         emotion = emotion_result["emotion"]
+
         history_text = self.conversation_manager.format_for_prompt(session_id)
         emotion_trend = self.conversation_manager.get_emotion_trend(session_id)
 
-        prompt = self.prompt_builder.build(
-            query=query,
-            contexts=contexts,
-            emotion=emotion,
-            history_text=history_text,
-            db_context=db_context,
-            visitor_name=visitor_name,
-            emotion_trend=emotion_trend,
-        )
-        return prompt, emotion
+        try:
+            prompt = self.prompt_builder.build(
+                query=query,
+                contexts=contexts,
+                emotion=emotion,
+                history_text=history_text,
+                db_context=db_context,
+                visitor_name=visitor_name,
+                emotion_trend=emotion_trend,
+            )
+            print(f"🟡 [_prepare] prompt构建完成, 长度={len(prompt) if prompt else 0}")
+        except Exception as e:
+            print(f"🔴 [_prepare] prompt_builder.build 异常: {e!r}")
+            import traceback; traceback.print_exc()
+            raise
 
-    def ask(
-            self,
-            query,
-            area_id,
-            session_id="default",
-            top_k=None,
-            visitor_name=None
-    ) -> tuple[str, list[str]]:  # 返回 (回答, 来源列表)
-        """阻塞式调用，返回 (完整回答字符串, 检索到的知识片段列表)"""
+        return prompt, emotion, contexts
+
+    def ask_stream(self, query, area_id, session_id="default",
+                   top_k=None, visitor_name=None):
+
+        print(f"🟢 [ask_stream] ===== 开始 ===== query={query!r}, area_id={area_id!r}, session_id={session_id!r}")
+
         if top_k is None:
             top_k = config.TOP_K_FINAL
 
         db_context = self._query_database(query, area_id)
+        print(f"🟡 [ask_stream] db_context={db_context!r}")
 
-        # 修改 _prepare 也返回 contexts
-        prompt, emotion, contexts = self._prepare_with_contexts(
+        prompt, emotion, contexts = self._prepare(
             query, session_id, top_k, db_context, visitor_name
         )
 
-        answer = self.llm.chat(prompt)
-
-        self.conversation_manager.add_user(session_id, query, emotion=emotion)
-        self.conversation_manager.add_assistant(session_id, answer)
-
-        return answer, contexts  # 返回来源
-
-    def _prepare_with_contexts(self, query: str, session_id: str, top_k: int, db_context, visitor_name):
-        """并发跑情感识别 + 向量检索，返回 (prompt, emotion, contexts)"""
-        with concurrent.futures.ThreadPoolExecutor() as executor:
-            emotion_future = executor.submit(self.emotion_detector.detect, query)
-            retrieve_future = executor.submit(self.retriever.retrieve, query, top_k)
-            emotion_result = emotion_future.result()
-            contexts = retrieve_future.result()  # 这就是来源
-
-        emotion = emotion_result["emotion"]
-        history_text = self.conversation_manager.format_for_prompt(session_id)
-        emotion_trend = self.conversation_manager.get_emotion_trend(session_id)
-
-        prompt = self.prompt_builder.build(
-            query=query,
-            contexts=contexts,
-            emotion=emotion,
-            history_text=history_text,
-            db_context=db_context,
-            visitor_name=visitor_name,
-            emotion_trend=emotion_trend,
-        )
-        return prompt, emotion, contexts
-
-    def ask_stream(
-            self,
-            query,
-            area_id,
-            session_id="default",
-            top_k=None,
-            visitor_name=None
-    ):
-        """
-        流式调用，逐 token yield 文字片段。
-        首字节延迟约 200-400ms，用户几乎立刻看到回答开始输出。
-
-        用法（终端）：
-            for chunk in rag.ask_stream("九龙灌浴几点有？"):
-                print(chunk, end="", flush=True)
-
-        用法（FastAPI StreamingResponse）：
-            return StreamingResponse(rag.ask_stream(query), media_type="text/plain")
-        """
-        if top_k is None:
-            top_k = config.TOP_K_FINAL
-
-        db_context = self._query_database(
-            query,
-            area_id
-        )
-
-        prompt, emotion = self._prepare(
-            query,
-            session_id,
-            top_k,
-            db_context,
-            visitor_name
-        )
-
-        full_answer_parts = []
-        for chunk in self.llm.chat_stream(prompt):
-            full_answer_parts.append(chunk)
-            yield chunk
-
-        full_answer = "".join(full_answer_parts)
-        self.conversation_manager.add_user(session_id, query, emotion=emotion)
-        self.conversation_manager.add_assistant(session_id, full_answer)
-
-    def clear_session(self, session_id: str):
-        self.conversation_manager.clear(session_id)
-
-    def get_session_info(self, session_id: str) -> dict:
-        return {
-            "session_id": session_id,
-            "turn_count": self.conversation_manager.turn_count(session_id),
-            "emotion_trend": self.conversation_manager.get_emotion_trend(session_id),
-            "history": self.conversation_manager.get_history(session_id),
+        # ===== 1. 先发 meta =====
+        print(f"🟢 [ask_stream] 准备yield meta, emotion={emotion!r}")
+        yield {
+            "type": "meta",
+            "emotion": emotion,
+            "session_id": session_id
         }
+        print("🟢 [ask_stream] meta已yield")
+
+        full_text = ""
+
+        # ===== 2. 真正流式 LLM =====
+        print(f"🟢 [ask_stream] 即将调用 self.llm.chat_stream(...), llm类型={type(self.llm)!r}")
+        print(f"🟢 [ask_stream] prompt前150字={prompt[:150]!r}")
+
+        try:
+            chunk_count = 0
+            for chunk in self.llm.chat_stream(prompt):
+                chunk_count += 1
+
+                if not chunk:
+                    print(f"🔴 [ask_stream] 第{chunk_count}个chunk为空被跳过")
+                    continue
+
+                full_text += chunk
+
+                yield {
+                    "type": "token",
+                    "content": chunk
+                }
+
+            print(f"🟢 [ask_stream] chat_stream循环结束, 共{chunk_count}个chunk, full_text长度={len(full_text)}")
+            if chunk_count == 0:
+                print("🔴 [ask_stream] 严重: self.llm.chat_stream(prompt) 一个chunk都没产出!")
+
+        except Exception as e:
+            print(f"🔴 [ask_stream] self.llm.chat_stream 抛出异常: {e!r}")
+            import traceback; traceback.print_exc()
+            raise
+
+        # ===== 3. 写入记忆 =====
+        self.conversation_manager.add_user(session_id, query, emotion=emotion)
+        self.conversation_manager.add_assistant(session_id, full_text)
+        print("🟢 [ask_stream] 对话记忆已写入")
+
+        hit = bool(contexts or db_context)
+        print(f"🟢 [ask_stream] hit={hit!r}")
+
+        # ===== 4. done =====
+        yield {
+            "type": "done",
+            "hit": hit
+        }
+        print("🟢 [ask_stream] ===== done已yield, 函数正常结束 =====")
